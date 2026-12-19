@@ -15,11 +15,16 @@
 #define NODE_ID 1 // set per node in platformio.ini
 #endif
 
-//  Sampling 
+// Sampling
 #define SAMPLE_RATE_HZ 1000
 #define BATCH_SAMPLES 50 // samples per UDP packet (50 ms at 1 kHz)
 #define SAMPLE_QUEUE_LEN 2000 // 2 s of buffering if Wi-Fi stalls
 
-//  Pins 
-#define PIN_LIGHT 34 // TEMT6000 SIG 
+// Pins
+#ifndef PIN_LIGHT
+#define PIN_LIGHT 34 // TEMT6000 SIG (must be an ADC1 pin: 32-39)
+#endif
+
+#ifndef PIN_PPS
 #define PIN_PPS 4 // ground-truth pulse from Pi GPIO18 (through 330 ohm)
+#endif

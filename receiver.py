@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Receive data and PPS packets from every node and log them to CSV.
 
-Record first, analyze later: this script does no processing, it just writes
-  data/<session>/node<N>_<channel>.csv   t_esp_us,value,seq,t_pi_rx_ns
-  data/<session>/node<N>_pps.csv         t_esp_us,seq,t_pi_rx_ns
+The files are saved as:
+- data/<session>/node<N>_<channel>.csv with columns t_esp_us,value,seq,t_pi_rx_ns
+- data/<session>/node<N>_pps.csv with columns t_esp_us,seq,t_pi_rx_ns
 
-t_pi_rx_ns is the Pi's arrival time (CLOCK_MONOTONIC). Keeping it lets you show
-later how much worse arrival-time stamping is than stamping at the sensor.
+t_pi_rx_ns is when the packet arrived at the Pi (CLOCK_MONOTONIC). It's kept so we
+can compare arrival-time stamping with stamping at the sensor later.
 
-Usage:  python3 receiver.py [--out data] [--port 5005]
+While it runs, open http://<pi-hostname>.local:8000 on a laptop for the live graph.
+Live sync (for the demo) also runs the offset/drift estimate on the incoming data,
+prints each matched event, and fills in the offset panel on the web page.
+
+Usage:
+python3 receiver.py [--out data] [--port 5005] [--web 8000] (--web 0 turns it off)
+python3 receiver.py --sync 1:light,2:light (default, use 2:imu for the IMU test)
+python3 receiver.py --sync off (record only)
 Stop with Ctrl+C.
 """
 import argparse
@@ -19,6 +26,8 @@ import time
 from collections import defaultdict
 
 import config
+import live_sync
+import live_view
 import packets
 
 
@@ -49,7 +58,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data")
     ap.add_argument("--port", type=int, default=config.DATA_PORT)
+    ap.add_argument("--web", type=int, default=8000, help="live graph port, 0 = off")
+    ap.add_argument("--sync", default="1:light,2:light",
+                    help="node:channel pair for live sync, or 'off'")
     args = ap.parse_args()
+
+    live = live_view.LiveBuffer(config.SAMPLE_RATE_HZ)
+    sync = None
+    if args.sync != "off":
+        (na, ca), (nb, cb) = [(int(x.split(":")[0]), x.split(":")[1]) for x in args.sync.split(",")]
+        sync = live_sync.LiveSync(live, (na, ca), (nb, cb))
+        sync.start()
+    if args.web:
+        live_view.start_server(live, args.web, sync)
 
     session = os.path.join(args.out, time.strftime("%Y%m%d_%H%M%S"))
     os.makedirs(session, exist_ok=True)
@@ -61,9 +82,10 @@ def main():
     sock.settimeout(0.5)
     print(f"Listening on UDP {args.port}, logging to {session}")
 
-    last_seq = {}                         # (node, type, channel) -> seq
+    last_seq = {} # (node, type, channel) -> seq
+    node_ip = {} # node -> IP address it sends from
     lost = defaultdict(int)
-    count = defaultdict(int)              # samples or edges since last status
+    count = defaultdict(int) # samples or edges since last status
     dropped = {}
     t_status = time.monotonic()
 
@@ -83,6 +105,10 @@ def main():
                 if key in last_seq and p["seq"] > last_seq[key] + 1:
                     lost[key] += p["seq"] - last_seq[key] - 1
                 last_seq[key] = p["seq"]
+                if node_ip.get(p["node"]) != addr[0]:
+                    node_ip[p["node"]] = addr[0]
+                    print(f"  node {p['node']} is at {addr[0]}   "
+                          f"(probes: python3 probes.py --node-ip {addr[0]} --plot)")
 
                 if p["type"] == packets.PKT_DATA:
                     ch = packets.CHANNELS.get(p["channel"], f"ch{p['channel']}")
@@ -92,11 +118,13 @@ def main():
                         w.writerow([t_us, v, p["seq"], now_ns])
                     count[key] += len(p["samples"])
                     dropped[p["node"]] = p["dropped"]
+                    live.add_samples(p["node"], ch, p["samples"])
                 elif p["type"] == packets.PKT_PPS:
                     w = log.writer(f"node{p['node']}_pps.csv",
                                    ["t_esp_us", "seq", "t_pi_rx_ns"])
                     w.writerow([p["t_us"], p["seq"], now_ns])
                     count[key] += 1
+                    live.add_pps(p["node"])
 
             if time.monotonic() - t_status >= 5.0:
                 dt = time.monotonic() - t_status

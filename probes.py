@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Deliverable 1: measure network delay between the Pi and one node. Soon will be two nodes
+"""Deliverable 1: measure the round-trip network delay between the Pi and one node.
 
-Sends timestamped probes; the node echoes them with its own receive and send
-times. Round-trip network delay is:
-    net_rtt = (Pi receive - Pi send) - (node send - node receive)
-which removes the node's processing time. One-way delay is estimated as
-net_rtt / 2 (true one-way delay needs synchronized clocks, which is the point).
+Sends timestamped probes, and the node echoes them back with its own receive and
+send times. The round-trip network delay is
+net_rtt = (Pi receive - Pi send) - (node send - node receive)
+which takes out the node's processing time. One-way delay is estimated as net_rtt / 2,
+since measuring the true one-way delay would need synchronized clocks.
 
-Usage:  python3 probes.py --node-ip 10.42.0.23 [--count 2000] [--interval 0.05]
+Usage: python3 probes.py --node-ip 10.42.0.23 [--count 2000] [--interval 0.05]
 """
 import argparse
 import csv
@@ -60,7 +60,7 @@ def main():
                 p = packets.parse(buf)
                 if p and p["type"] == packets.PKT_ECHO and p["seq"] == seq:
                     got = (p, t_rx)
-                    break                           # ignore late echoes of older probes
+                    break # ignore late echoes of older probes
             if got is None:
                 lost += 1
                 w.writerow([seq, t_tx, "", "", "", "", "", ""])

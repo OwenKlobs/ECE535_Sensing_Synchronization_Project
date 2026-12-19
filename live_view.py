@@ -1,16 +1,18 @@
-"""Live graph of incoming sensor data, served by the Pi to any browser on the network.
+"""Gateway monitor web page, served by the Pi to any browser on the same network.
 
-receiver.py feeds samples into LiveBuffer and starts the web server; open
-http://<pi-hostname>.local:8000 on your laptop to watch. Uses only the Python
-standard library and a plain <canvas>, so nothing extra to install.
+receiver.py feeds samples into LiveBuffer and starts the web server. Open
+http://<pi-hostname>.local:8000 on a laptop to see the raw sensor signals and, when
+live sync is on, the clock offset at each matched event with the fitted drift line.
+Only uses the standard library and a plain <canvas>, so nothing extra to install.
 """
 import json
 import socket
 import threading
-import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+import numpy as np
 
 MAX_SECONDS = 60
 
@@ -28,11 +30,30 @@ class LiveBuffer:
             d = self.series.get(key)
             if d is None:
                 d = self.series[key] = deque(maxlen=self.maxlen)
+            elif d and samples and samples[0][0] < d[-1][0] - 1e6:
+                d.clear() # node restarted: its clock began again at zero
             d.extend(samples)
 
     def add_pps(self, node):
         with self.lock:
             self.pps[node] = self.pps.get(node, 0) + 1
+
+    def recent(self, node, channel, seconds):
+        """Last `seconds` of one series as numpy arrays (t_us, value), sorted by time."""
+        with self.lock:
+            d = self.series.get((node, channel))
+            data = list(d) if d else []
+        if not data:
+            return np.array([]), np.array([])
+        arr = np.asarray(data, dtype=np.float64)
+        arr = arr[arr[:, 0] >= arr[-1, 0] - seconds * 1e6]
+        arr = arr[np.argsort(arr[:, 0], kind="stable")]
+        return arr[:, 0], arr[:, 1]
+
+    def latest_t(self, node, channel):
+        with self.lock:
+            d = self.series.get((node, channel))
+            return d[-1][0] if d else None
 
     def snapshot(self, seconds, points=1200):
         """Last `seconds` of each series, reduced to min/max pairs so spikes survive."""
@@ -40,7 +61,7 @@ class LiveBuffer:
         with self.lock:
             items = [(k, list(d)) for k, d in self.series.items()]
             pps = dict(self.pps)
-        for (node, ch), data in items:
+        for (node, ch), data in sorted(items):
             if not data:
                 continue
             t_end = data[-1][0]
@@ -64,84 +85,194 @@ class LiveBuffer:
                     xs += [x, x]
                     ys += [lo, hi]
             n = len(sel)
-            rate = (n - 1) / ((sel[-1][0] - sel[0][0]) / 1e6) if n > 1 and sel[-1][0] > sel[0][0] else 0
+            span = (sel[-1][0] - sel[0][0]) / 1e6 if n > 1 else 0
             out[f"{node}:{ch}"] = {"node": node, "channel": ch, "x": xs, "y": ys,
-                                   "last": data[-1][1], "rate": round(rate, 1),
+                                   "last": data[-1][1], "rate": round((n - 1) / span, 1) if span else 0,
                                    "pps": pps.get(node, 0)}
         return out
 
 
 PAGE = """<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Live sensor view</title>
+<title>Gateway monitor</title>
 <style>
-:root{--bg:#f7f7f5;--fg:#222;--muted:#666;--grid:#ddd;--card:#fff}
-@media (prefers-color-scheme:dark){:root{--bg:#1b1b1a;--fg:#eee;--muted:#aaa;--grid:#383836;--card:#252524}}
-body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif}
-h1{font-size:18px;font-weight:500;margin:0 0 12px}
-.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
-button{font:inherit;padding:6px 12px;border-radius:8px;border:1px solid var(--grid);background:var(--card);color:var(--fg);cursor:pointer}
-button.on{border-color:var(--fg)}
-#stats{display:flex;flex-wrap:wrap;gap:16px;margin:10px 0;color:var(--muted)}
-.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
-canvas{width:100%;height:60vh;background:var(--card);border-radius:12px;display:block}
+body{margin:0;padding:18px 22px;background:#fff;color:#111;font:15px "DejaVu Sans",Arial,sans-serif}
+.mono{font-family:"DejaVu Sans Mono",Consolas,monospace}
+header{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid #111;padding-bottom:6px;margin-bottom:12px}
+h1{font-size:20px;font-weight:bold;margin:0}
+#status{font-size:13px;color:#444}
+.readouts{display:grid;grid-template-columns:repeat(5,1fr);border:1px solid #999;margin-bottom:14px}
+.ro{padding:8px 10px;border-right:1px solid #ccc}
+.ro:last-child{border-right:0}
+.ro .k{font-size:12px;color:#555}
+.ro .v{font-size:22px;margin-top:2px}
+.panel{border:1px solid #999;margin-bottom:14px}
+.ph{display:flex;justify-content:space-between;align-items:center;background:#f2f2f2;border-bottom:1px solid #999;padding:5px 10px;font-size:13px}
+.ph b{font-size:14px}
+button{font:13px "DejaVu Sans",Arial,sans-serif;padding:2px 9px;border:1px solid #888;background:#fff;cursor:pointer;margin-left:3px}
+button.on{background:#111;color:#fff;border-color:#111}
+canvas{display:block;width:100%;height:300px}
+.note{font-size:12px;color:#555;padding:4px 10px 6px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+td{border-top:1px solid #ddd;padding:6px 10px}
+td.k{color:#555;width:38%}
 </style></head><body>
-<h1>Live sensor view</h1>
-<div class="bar">
-  <span>Window</span>
-  <button data-s="5">5 s</button><button data-s="10" class="on">10 s</button>
-  <button data-s="30">30 s</button><button data-s="60">60 s</button>
-  <button id="pause">Pause</button>
+<header><h1>Time sync via sensing: gateway monitor</h1><div id="status" class="mono">waiting for nodes</div></header>
+
+<div class="readouts">
+  <div class="ro"><div class="k">Clock offset, B &minus; A</div><div class="v mono" id="r_off">&mdash;</div></div>
+  <div class="ro"><div class="k">Relative drift</div><div class="v mono" id="r_drift">&mdash;</div></div>
+  <div class="ro"><div class="k">Matched events</div><div class="v mono" id="r_n">&mdash;</div></div>
+  <div class="ro"><div class="k">Last prediction error</div><div class="v mono" id="r_err">&mdash;</div></div>
+  <div class="ro"><div class="k">Fit residual (std)</div><div class="v mono" id="r_res">&mdash;</div></div>
 </div>
-<div id="stats">Waiting for data...</div>
-<canvas id="c"></canvas>
+
+<div class="panel">
+  <div class="ph"><b>Sensor signals</b>
+    <span>window <button data-s="5">5 s</button><button data-s="10" class="on">10 s</button><button data-s="30">30 s</button><button data-s="60">60 s</button><button id="pause">pause</button></span></div>
+  <canvas id="sig"></canvas>
+  <div class="note mono" id="legend"></div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>Clock offset at each matched event</b><span class="mono" id="pairlabel"></span></div>
+  <canvas id="off"></canvas>
+  <div class="note" id="offnote">Each dot is one event both nodes saw. The slope of the line is the drift.</div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>Newest matched event, converted</b><span>model fitted on earlier events only</span></div>
+  <table class="mono">
+    <tr><td class="k">Node A stamped it at</td><td id="c_a">&mdash;</td></tr>
+    <tr><td class="k">Node B stamped it at</td><td id="c_b">&mdash;</td></tr>
+    <tr><td class="k">Node B stamp on node A's clock</td><td id="c_ba">&mdash;</td></tr>
+    <tr><td class="k">Difference from node A</td><td id="c_d">&mdash;</td></tr>
+  </table>
+</div>
+
 <script>
-const colors=["#1D9E75","#D85A30","#534AB7","#BA7517"];
-let seconds=10, paused=false, last=null;
-document.querySelectorAll("button[data-s]").forEach(b=>b.onclick=()=>{
-  seconds=+b.dataset.s; document.querySelectorAll("button[data-s]").forEach(x=>x.classList.toggle("on",x===b));});
-document.getElementById("pause").onclick=e=>{paused=!paused;e.target.textContent=paused?"Resume":"Pause";};
-const cv=document.getElementById("c"), ctx=cv.getContext("2d");
-function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim();}
-function draw(data){
-  const dpr=window.devicePixelRatio||1, W=cv.clientWidth, H=cv.clientHeight;
-  cv.width=W*dpr; cv.height=H*dpr; ctx.setTransform(dpr,0,0,dpr,0,0);
-  ctx.clearRect(0,0,W,H);
-  const L=52,R=12,T=12,B=30, pw=W-L-R, ph=H-T-B;
-  ctx.strokeStyle=css("--grid"); ctx.fillStyle=css("--muted"); ctx.font="12px system-ui"; ctx.lineWidth=1;
-  for(let v=0; v<=4096; v+=1024){const y=T+ph-(v/4096)*ph; ctx.beginPath(); ctx.moveTo(L,y); ctx.lineTo(L+pw,y); ctx.stroke();
-    ctx.textAlign="right"; ctx.fillText(v,L-6,y+4);}
-  const step=seconds<=10?1:seconds<=30?5:10;
-  for(let s=0; s<=seconds; s+=step){const x=L+pw-(s/seconds)*pw; ctx.textAlign="center"; ctx.fillText(s?("-"+s+" s"):"now",x,H-10);}
-  const keys=Object.keys(data).sort();
-  keys.forEach((k,i)=>{const d=data[k]; ctx.strokeStyle=colors[i%colors.length]; ctx.lineWidth=1.5; ctx.beginPath();
-    let started=false;
-    for(let j=0;j<d.x.length;j++){ if(d.x[j]<-seconds) continue;
-      const x=L+pw+(d.x[j]/seconds)*pw, y=T+ph-(d.y[j]/4096)*ph;
-      if(!started){ctx.moveTo(x,y); started=true;} else ctx.lineTo(x,y);}
-    ctx.stroke();});
-  document.getElementById("stats").innerHTML = keys.length? keys.map((k,i)=>{const d=data[k];
-    return `<span><span class="dot" style="background:${colors[i%colors.length]}"></span>Node ${d.node} ${d.channel}: <b>${d.last}</b> &middot; ${d.rate} samples/s &middot; PPS ${d.pps}</span>`;}).join("")
-    : "Waiting for data...";
+const C = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"];
+let seconds = 10, paused = false, sig = null, sync = null;
+document.querySelectorAll("button[data-s]").forEach(b => b.onclick = () => {
+  seconds = +b.dataset.s;
+  document.querySelectorAll("button[data-s]").forEach(x => x.classList.toggle("on", x === b));
+});
+document.getElementById("pause").onclick = e => { paused = !paused; e.target.textContent = paused ? "resume" : "pause"; };
+
+function setup(cv) {
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  return [ctx, W, H];
 }
-async function tick(){
-  if(!paused){ try{ const r=await fetch("/data?s="+seconds); last=await r.json(); }catch(e){} }
-  if(last) draw(last);
-  setTimeout(tick,200);
+function niceStep(range, target) {
+  const raw = range / target, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+  return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p;
 }
-window.onresize=()=>{ if(last) draw(last); };
+function axes(ctx, W, H, x0, x1, y0, y1, xlabel, ylabel) {
+  const L = 70, R = 14, T = 10, B = 40, pw = W - L - R, ph = H - T - B;
+  const X = x => L + (x - x0) / (x1 - x0) * pw, Y = y => T + ph - (y - y0) / (y1 - y0) * ph;
+  ctx.font = "12px DejaVu Sans, Arial"; ctx.fillStyle = "#333"; ctx.lineWidth = 1;
+  const ys = niceStep(y1 - y0, 5);
+  for (let v = Math.ceil(y0 / ys) * ys; v <= y1 + 1e-9; v += ys) {
+    ctx.strokeStyle = "#e3e3e3"; ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(L + pw, Y(v)); ctx.stroke();
+    ctx.textAlign = "right"; ctx.fillText(+v.toFixed(6), L - 6, Y(v) + 4);
+  }
+  const xs = niceStep(x1 - x0, 8);
+  for (let v = Math.ceil(x0 / xs) * xs; v <= x1 + 1e-9; v += xs) {
+    ctx.strokeStyle = "#e3e3e3"; ctx.beginPath(); ctx.moveTo(X(v), T); ctx.lineTo(X(v), T + ph); ctx.stroke();
+    ctx.textAlign = "center"; ctx.fillText(+v.toFixed(6), X(v), T + ph + 16);
+  }
+  ctx.strokeStyle = "#111"; ctx.strokeRect(L, T, pw, ph);
+  ctx.textAlign = "center"; ctx.fillText(xlabel, L + pw / 2, H - 6);
+  ctx.save(); ctx.translate(14, T + ph / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(ylabel, 0, 0); ctx.restore();
+  return [X, Y, L, T, pw, ph];
+}
+function drawSignals() {
+  const [ctx, W, H] = setup(document.getElementById("sig"));
+  const keys = sig ? Object.keys(sig) : [];
+  let ymax = 4095;
+  if (keys.length && keys.every(k => sig[k].channel === "imu")) ymax = Math.max(100, ...keys.map(k => Math.max(...sig[k].y, 0)));
+  const [X, Y, L, T, pw, ph] = axes(ctx, W, H, -seconds, 0, 0, ymax, "time before now (s)", "ADC counts");
+  ctx.save(); ctx.beginPath(); ctx.rect(L, T, pw, ph); ctx.clip();
+  keys.forEach((k, i) => {
+    const d = sig[k]; ctx.strokeStyle = C[i % C.length]; ctx.lineWidth = 1; ctx.beginPath();
+    let first = true;
+    for (let j = 0; j < d.x.length; j++) {
+      if (d.x[j] < -seconds) continue;
+      const px = X(d.x[j]), py = Y(Math.min(d.y[j], ymax));
+      if (first) { ctx.moveTo(px, py); first = false; } else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  });
+  ctx.restore();
+  document.getElementById("legend").innerHTML = keys.map((k, i) => {
+    const d = sig[k];
+    return `<span style="color:${C[i % C.length]}">&#9632;</span> node ${d.node} ${d.channel}: ${d.last} counts, ${d.rate.toFixed(1)} samples/s, PPS ${d.pps}`;
+  }).join("&nbsp;&nbsp;&nbsp;");
+  document.getElementById("status").textContent = keys.length ? `${keys.length} stream(s) live` : "waiting for nodes";
+}
+function drawOffsets() {
+  const [ctx, W, H] = setup(document.getElementById("off"));
+  if (!sync || !sync.ready) {
+    axes(ctx, W, H, 0, 60, -1, 1, "time on node A clock since first matched event (s)", "offset change (ms)");
+    ctx.fillStyle = "#555"; ctx.font = "14px DejaVu Sans, Arial"; ctx.textAlign = "center";
+    ctx.fillText("waiting for 3 events seen by both nodes", W / 2, H / 2);
+    return;
+  }
+  const xs = sync.x, ys = sync.y.map(v => v / 1000);
+  const fy = sync.fit_y.map(v => v / 1000);
+  const all = ys.concat(fy);
+  let y0 = Math.min(...all), y1 = Math.max(...all), pad = Math.max((y1 - y0) * 0.15, 0.05);
+  const x1 = Math.max(xs[xs.length - 1], 10);
+  const [X, Y, L, T, pw, ph] = axes(ctx, W, H, 0, x1 * 1.02, y0 - pad, y1 + pad,
+    "time on node A clock since first matched event (s)", "offset change (ms)");
+  ctx.save(); ctx.beginPath(); ctx.rect(L, T, pw, ph); ctx.clip();
+  ctx.strokeStyle = C[1]; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.moveTo(X(sync.fit_x[0]), Y(fy[0])); ctx.lineTo(X(sync.fit_x[1]), Y(fy[1])); ctx.stroke();
+  ctx.fillStyle = C[0];
+  for (let i = 0; i < xs.length; i++) { ctx.beginPath(); ctx.arc(X(xs[i]), Y(ys[i]), 3, 0, 2 * Math.PI); ctx.fill(); }
+  ctx.restore();
+  document.getElementById("pairlabel").textContent = `${sync.b} minus ${sync.a}, relative to ${(sync.base_us / 1e6).toFixed(6)} s`;
+}
+function fmtUs(v) { return v === null || v === undefined ? "\\u2014" : (Math.abs(v) >= 1000 ? (v / 1000).toFixed(2) + " ms" : v.toFixed(0) + " us"); }
+function readouts() {
+  const s = sync && sync.ready ? sync : null;
+  document.getElementById("r_off").textContent = s ? (s.offset_us / 1e6).toFixed(6) + " s" : "\\u2014";
+  document.getElementById("r_drift").textContent = s ? s.drift_ppm.toFixed(2) + " ppm" : "\\u2014";
+  document.getElementById("r_n").textContent = s ? `${s.n}` : "\\u2014";
+  document.getElementById("r_err").textContent = s ? fmtUs(s.last_err_us) : "\\u2014";
+  document.getElementById("r_res").textContent = s ? fmtUs(s.resid_us) : "\\u2014";
+  const c = s && s.last_event;
+  document.getElementById("c_a").textContent = c ? c.a_s.toFixed(6) + " s" : "\\u2014";
+  document.getElementById("c_b").textContent = c ? c.b_s.toFixed(6) + " s" : "\\u2014";
+  document.getElementById("c_ba").textContent = c ? c.b_conv_s.toFixed(6) + " s" : "\\u2014";
+  document.getElementById("c_d").textContent = c ? (c.diff_us >= 0 ? "+" : "") + fmtUs(c.diff_us) : "\\u2014";
+}
+async function tick() {
+  if (!paused) {
+    try { sig = await (await fetch("/data?s=" + seconds)).json(); } catch (e) {}
+    try { sync = await (await fetch("/sync")).json(); } catch (e) {}
+  }
+  drawSignals(); drawOffsets(); readouts();
+  setTimeout(tick, 500);
+}
+window.onresize = () => { drawSignals(); drawOffsets(); };
 tick();
 </script></body></html>
 """
 
 
-def start_server(buffer, port=8000):
+def start_server(buffer, port=8000, sync=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             url = urlparse(self.path)
             if url.path == "/data":
                 s = float(parse_qs(url.query).get("s", ["10"])[0])
                 body = json.dumps(buffer.snapshot(min(max(s, 1), MAX_SECONDS))).encode()
+                ctype = "application/json"
+            elif url.path == "/sync":
+                body = json.dumps(sync.snapshot() if sync else {"ready": False}).encode()
                 ctype = "application/json"
             elif url.path == "/":
                 body, ctype = PAGE.encode(), "text/html; charset=utf-8"

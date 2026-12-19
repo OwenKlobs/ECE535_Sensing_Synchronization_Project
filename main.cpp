@@ -1,13 +1,14 @@
-// Stage 1 sensing node: TEMT6000 light sensor -> timestamped samples -> Pi over Wi-Fi UDP.
+// Sensing node: reads the TEMT6000 light sensor, timestamps every sample, and sends
+// the samples to the Pi over Wi-Fi UDP.
 //
 // What runs where:
-//   sampler (esp_timer, 1 kHz)  : timestamp + analogRead -> sampleQ
-//   PPS ISR (GPIO4 rising edge)  : timestamp -> ppsQ
-//   AsyncUDP callback            : answers delay probes immediately
-//   loop()                       : drains queues, sends DATA and PPS packets
+// - sampler (esp_timer, 1 kHz): timestamp + analogRead, pushed to sampleQ
+// - PPS ISR (rising edge on PIN_PPS): timestamp, pushed to ppsQ
+// - AsyncUDP callback: answers delay probes right away
+// - loop(): empties the queues and sends DATA and PPS packets
 //
-// The node never synchronizes anything. It only stamps data with its own clock,
-// exactly like a HAEST sensing device.
+// The node doesn't do any syncing. It only stamps data with its own clock, the same
+// way a HAEST sensing device does.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -26,12 +27,12 @@ static volatile uint32_t ppsCount = 0;
 static volatile uint16_t lastValue = 0;
 static uint32_t sendFailures = 0;
 
-static WiFiUDP   dataUdp;
-static AsyncUDP  probeUdp;
+static WiFiUDP dataUdp;
+static AsyncUDP probeUdp;
 static IPAddress gatewayIp;
-static uint32_t  dataSeq = 0, ppsSeq = 0;
+static uint32_t dataSeq = 0, ppsSeq = 0;
 
-// Sampling (runs every 1/SAMPLE_RATE_HZ seconds) 
+// Sampling (runs every 1/SAMPLE_RATE_HZ seconds)
 static void sampleCallback(void*) {
   Sample s;
   s.t_us = (uint64_t)esp_timer_get_time(); // timestamp at capture, not at send
@@ -41,7 +42,7 @@ static void sampleCallback(void*) {
   if (xQueueSend(sampleQ, &s, 0) != pdTRUE) samplesDropped++;
 }
 
-// Ground-truth pulse 
+// Ground-truth pulse
 static void IRAM_ATTR ppsIsr() {
   uint64_t t = (uint64_t)esp_timer_get_time();
   BaseType_t woke = pdFALSE;
@@ -50,8 +51,7 @@ static void IRAM_ATTR ppsIsr() {
   if (woke) portYIELD_FROM_ISR();
 }
 
-// Delay probes
-// Echos straight from the network callback 
+// Delay probes: echoed straight from the network callback
 static void onProbe(AsyncUDPPacket packet) {
   uint64_t tRx = (uint64_t)esp_timer_get_time();
   if (packet.length() < sizeof(ProbePkt)) return;
@@ -61,13 +61,13 @@ static void onProbe(AsyncUDPPacket packet) {
 
   EchoPkt e;
   e.h = PktHeader{PKT_ECHO, PROTO_VERSION, NODE_ID, CH_NONE, pr.h.seq};
-  e.t_pi_tx_ns  = pr.t_pi_tx_ns;
+  e.t_pi_tx_ns = pr.t_pi_tx_ns;
   e.t_esp_rx_us = tRx;
   e.t_esp_tx_us = (uint64_t)esp_timer_get_time();
   packet.write((uint8_t*)&e, sizeof(e)); // reply to the sender
 }
 
-//  Networking helpers 
+// Networking helpers
 static void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false); // modem sleep adds large, variable delay
@@ -131,7 +131,7 @@ static void printStats() {
   lastTaken = taken;
 }
 
-// Setup / loop 
+// Setup and loop
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -139,7 +139,7 @@ void setup() {
   analogReadResolution(12); // 0-4095; default attenuation covers ~0-3.1 V
 
   sampleQ = xQueueCreate(SAMPLE_QUEUE_LEN, sizeof(Sample));
-  ppsQ    = xQueueCreate(16, sizeof(uint64_t));
+  ppsQ = xQueueCreate(16, sizeof(uint64_t));
 
   connectWiFi();
   resolveGateway();
